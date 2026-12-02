@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -15,6 +16,7 @@ import pytest
 import yaml
 
 from tools import community_ci, legal_headers
+from tools.ci.docker_image import toolchain_identity
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -697,6 +699,47 @@ def test_cpu_image_installs_the_same_pinned_community_requirements() -> None:
     assert "!requirements/community-ci.txt" not in dockerignore
 
 
+def _single(pattern: str, text: str, name: str) -> str:
+    values = set(re.findall(pattern, text, re.MULTILINE))
+    assert len(values) == 1, f"{name}: expected one value, found {sorted(values)}"
+    return values.pop()
+
+
+def test_cpu_image_matches_the_gating_image_toolchain() -> None:
+    """Community CPU runs the same C++ and Python units as the internal gating image.
+
+    Internal premerge relies on this gate for the units, so both images must
+    compile against the same CUDA, TensorRT, PyTorch and OpenCV.
+    """
+    gating = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    cpu = (REPO_ROOT / "Dockerfile.community-cpu").read_text(encoding="utf-8")
+    identity = toolchain_identity(REPO_ROOT)
+
+    tensorrt = _single(r"^ARG TENSORRT_VERSION=(\S+)$", cpu, "CPU TensorRT")
+    assert identity["dockerfile_tensorrt"] == [tensorrt]
+    assert _single(r"^ARG TENSORRT_APT_VERSION=(\S+)$", cpu, "CPU TensorRT apt") == _single(
+        r'"libnvinfer11=([^"]+)"', gating, "gating TensorRT apt"
+    )
+
+    cuda_image = r"nvidia/cuda:(\d+\.\d+\.\d+)-\w+-(ubuntu[\d.]+)@sha256:"
+    assert re.findall(cuda_image, cpu) == re.findall(cuda_image, gating)
+    assert len(re.findall(cuda_image, cpu)) == 1
+    (cuda,) = identity["cuda"]
+    versioned_cuda_packages = re.findall(r"^\s+[a-z][\w.-]*?-(\d+-\d+) \\$", cpu, re.MULTILINE)
+    assert versioned_cuda_packages
+    assert set(versioned_cuda_packages) == {cuda.replace(".", "-")}
+
+    assert _single(r"^ARG TORCH_VERSION=(\S+)$", cpu, "CPU torch") == _single(
+        r'"torch==([^"]+)"', gating, "gating torch"
+    )
+    for pin in (r"transformers==([\d.]+)", r"^ENV TORCH_CUDA_ARCH_LIST=(\S+)$"):
+        assert _single(pin, cpu, pin) == _single(pin, gating, pin)
+
+    opencv = set(re.findall(r"\blibopencv-[\w-]+-dev\b", gating))
+    assert opencv
+    assert opencv <= set(re.findall(r"\blibopencv-[\w-]+-dev\b", cpu))
+
+
 def test_gpu_image_verifies_the_native_byok_dependency() -> None:
     """The GPU image fails during construction if the native TVM-FFI input is absent."""
     dockerfile = (REPO_ROOT / "Dockerfile.dev.x86-gpu").read_text(encoding="utf-8")
@@ -1365,6 +1408,72 @@ def test_only_complete_pipeline_publishes_stable_and_dev_results(
         assert f"context={lane.title()} Community CI" in calls
         assert (tmp_path / "output").read_text() == "reported=true\n"
         assert int((tmp_path / "counter").read_text()) == (2 if queued_first else 1)
+
+
+def test_publisher_keeps_waiting_through_a_failed_run_lookup(tmp_path):
+    """A transient API error while observing the run must not publish a failure."""
+    fake = tmp_path / "gh"
+    fake.write_text(
+        "#!/usr/bin/env python3\nimport json,os,sys\nfrom pathlib import Path\n"
+        "if any(a.startswith('/repos/') and '/actions/runs/' in a for a in sys.argv):\n"
+        " counter=Path(os.environ['COUNTER'])\n"
+        " count=int(counter.read_text())+1 if counter.exists() else 1\n"
+        " counter.write_text(str(count))\n"
+        " if count==1:\n"
+        "  print('gh: Server Error (HTTP 502)', file=sys.stderr); sys.exit(1)\n"
+        " print(os.environ['RUN'])\n"
+        "else: Path(os.environ['CALLS']).write_text('\\n'.join(sys.argv[1:]))\n"
+    )
+    fake.chmod(0o755)
+    sleep = tmp_path / "sleep"
+    sleep.write_text("#!/bin/sh\nexit 0\n")
+    sleep.chmod(0o755)
+    head, merge = "a" * 40, "b" * 40
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            _workflow_step_script(
+                "community-ci.yml", "dispatch", "Publish the complete workflow conclusion"
+            ),
+        ],
+        env={
+            **os.environ,
+            "PATH": f"{tmp_path}:{os.environ['PATH']}",
+            "PIPELINE_RUN_ID": "42",
+            "CI_BRANCH": "main",
+            "LANE": "stable",
+            "PR_NUMBER": "17",
+            "HEAD_SHA": head,
+            "STATUS_CONTEXT": "Stable Community CI",
+            "SOURCE_SNAPSHOT": json.dumps({"merge_sha": merge}),
+            "GITHUB_SERVER_URL": "https://github.com",
+            "GITHUB_REPOSITORY": "example/source",
+            "GITHUB_OUTPUT": str(tmp_path / "output"),
+            "CALLS": str(tmp_path / "calls"),
+            "COUNTER": str(tmp_path / "counter"),
+            "RUN": json.dumps(
+                {
+                    "path": ".github/workflows/community-ci.yml",
+                    "event": "workflow_dispatch",
+                    "head_branch": "main",
+                    "display_title": f"Stable Community CI · PR #17 · head {head} · merge {merge}",
+                    "status": "completed",
+                    "conclusion": "success",
+                }
+            ),
+        },
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "observation is unavailable" in result.stdout
+    assert int((tmp_path / "counter").read_text()) == 2
+    calls = (tmp_path / "calls").read_text().splitlines()
+    assert "state=success" in calls
+    assert "context=Stable Community CI" in calls
+    assert (tmp_path / "output").read_text() == "reported=true\n"
 
 
 @pytest.mark.parametrize("ready_after", [1, 2, 7])
