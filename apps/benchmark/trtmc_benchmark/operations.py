@@ -97,6 +97,7 @@ _OPERATIONS = (
     ),
     OperationSpec(name="encode_spectrogram", rate_metrics=(RateMetric("encoded_spectrograms", "spectrograms_per_s"),)),
     OperationSpec(name="encode_document", rate_metrics=(RateMetric("encoded_documents", "documents_per_s"),)),
+    OperationSpec(name="encode_document_tokens", rate_metrics=(RateMetric("encoded_documents", "documents_per_s"),)),
     OperationSpec(name="relevance", rate_metrics=(RateMetric("scored_pairs", "pairs_per_s"),)),
     OperationSpec(name="video_relevance", rate_metrics=(RateMetric("scored_pairs", "pairs_per_s"),)),
     OperationSpec(name="encode_video", rate_metrics=(RateMetric("encoded_videos", "videos_per_s"),)),
@@ -169,6 +170,21 @@ _OPERATIONS = (
             ),
             RateMetric("output_audio_seconds", "output_audio_seconds_per_s"),
         ),
+    ),
+    OperationSpec(
+        name="codec_audio",
+        rate_metrics=(
+            RateMetric(
+                "input_audio_seconds",
+                "input_audio_seconds_per_s",
+                inverse_result_name="input_realtime_factor",
+            ),
+            RateMetric("output_audio_seconds", "output_audio_seconds_per_s"),
+        ),
+    ),
+    OperationSpec(
+        name="classify_video",
+        rate_metrics=(RateMetric("classified_videos", "videos_per_s"),),
     ),
     OperationSpec(
         name="segment_video",

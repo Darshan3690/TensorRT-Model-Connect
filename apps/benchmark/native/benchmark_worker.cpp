@@ -227,7 +227,7 @@ Json run_generate(trtmc::ITask& task, const Json& request, const Timing& timing)
     if (request.contains("token_ids"))
         throw std::invalid_argument("token_ids requires a semantic TextSource Task");
     const std::string prompt = request.at("prompt").get<std::string>();
-    const auto config = text_config(request);
+    auto config = text_config(request);
     if (!request.contains("image_path")) {
         auto& interface = require_interface<trtmc::ITextGeneration>(task, "ITextGeneration");
         return measure(
@@ -242,6 +242,8 @@ Json run_generate(trtmc::ITask& task, const Json& request, const Timing& timing)
     }
     auto& interface =
         require_interface<trtmc::IVisionLanguageGeneration>(task, "IVisionLanguageGeneration");
+    if (!request.contains("max_new_tokens"))
+        config.max_new_tokens = interface.default_vision_max_new_tokens(config.max_new_tokens);
     const std::string path = request.at("image_path").get<std::string>();
     std::optional<Image> cached;
     if (!timing.asset_loading_included)
@@ -461,7 +463,8 @@ Json run_transcribe(trtmc::ITask& task, const Json& request, const Timing& timin
     if (!streaming) {
         auto& interface = require_interface<trtmc::ITranscription>(task, "ITranscription");
         trtmc::TranscriptionConfig config;
-        config.max_output_tokens = optional_value<std::int32_t>(request, "max_new_tokens", 224);
+        config.max_output_tokens = optional_value<std::int32_t>(
+            request, "max_new_tokens", interface.default_max_output_tokens());
         config.source_language = optional_value<std::string>(request, "language", "en");
         return measure(
             timing,
@@ -1078,6 +1081,117 @@ Json run_analyze_layout(trtmc::ITask& task, const Json& request, const Timing& t
                         {"units", "pixels"},
                         {"image_height", result.image_height},
                         {"image_width", result.image_width}};
+        });
+}
+
+Json run_encode_document_tokens(trtmc::ITask& task, const Json& request, const Timing& timing) {
+    auto& encoder = require_interface<trtmc::IDocumentEncoding>(task, "IDocumentEncoding");
+    trtmc::DocumentEncodingRequest req;
+    req.token_ids = request.at("token_ids").get<std::vector<std::int32_t>>();
+    const auto& raw_boxes = request.at("boxes");
+    if (!raw_boxes.is_array() || raw_boxes.size() != req.token_ids.size())
+        throw std::invalid_argument("document_encoding boxes must match token_ids length");
+    req.boxes.reserve(raw_boxes.size());
+    for (const auto& box : raw_boxes) {
+        if (!box.is_array() || box.size() != 4)
+            throw std::invalid_argument("document_encoding box must have 4 coordinates");
+        req.boxes.push_back({box.at(0).get<float>(), box.at(1).get<float>(), box.at(2).get<float>(),
+                             box.at(3).get<float>()});
+    }
+    if (request.contains("attention_mask"))
+        req.attention_mask = request.at("attention_mask").get<std::vector<std::int32_t>>();
+    if (request.contains("token_type_ids"))
+        req.token_type_ids = request.at("token_type_ids").get<std::vector<std::int32_t>>();
+    return measure(
+        timing, [&]() { return encoder.encode(req); },
+        [](const trtmc::DocumentEncodingResult& result) {
+            return Json{{"encoded_documents", 1},
+                        {"values", result.token_features},
+                        {"pooled_features", result.pooled_features},
+                        {"shape", {result.tokens, result.dim}}};
+        });
+}
+
+Json run_codec_audio(trtmc::ITask& task, const Json& request, const Timing& timing) {
+    auto& codec = require_interface<trtmc::IAudioCodec>(task, "IAudioCodec");
+    const std::string path = request.at("audio_path").get<std::string>();
+    const auto num_codebooks = optional_value<std::int32_t>(request, "num_codebooks", 0);
+    std::optional<Audio> cached;
+    if (!timing.asset_loading_included)
+        cached = read_wav(path);
+    auto write_audio = [prefix = request.at("_artifact_prefix").get<std::string>(),
+                        iteration = std::uint64_t{0}](const trtmc::AudioResult& result) mutable {
+        const auto out = prefix + "." + std::to_string(++iteration) + ".wav";
+        trtmc::cli::io::write_wav(result, out);
+        return std::filesystem::path(out).filename().string();
+    };
+    return measure(
+        timing,
+        [&]() {
+            std::optional<Audio> loaded;
+            if (!cached)
+                loaded = read_wav(path);
+            const Audio& audio = cached ? *cached : *loaded;
+            trtmc::AudioCodecRequest req;
+            req.samples = {audio.samples.data(), audio.samples.size()};
+            req.sample_rate = audio.sample_rate;
+            req.channels = 1;
+            req.num_codebooks = num_codebooks;
+            auto tokens = codec.encode(req);
+            auto decoded = codec.decode(tokens);
+            return std::tuple<trtmc::AudioResult, std::int32_t, std::int64_t, double>{
+                std::move(decoded), tokens.codebooks, tokens.frames,
+                static_cast<double>(audio.samples.size()) / audio.sample_rate};
+        },
+        [&](const auto& value) {
+            const auto& [audio_out, codebooks, frames, input_seconds] = value;
+            auto output = audio_observation(audio_out);
+            output["input_audio_seconds"] = input_seconds;
+            output["codebooks"] = codebooks;
+            output["frames"] = frames;
+            if (!audio_out.samples.empty() && audio_out.sample_rate > 0)
+                output["audio_artifact"] = write_audio(audio_out);
+            return output;
+        });
+}
+
+Json run_classify_video(trtmc::ITask& task, const Json& request, const Timing& timing) {
+    auto& cls = require_interface<trtmc::IVideoClassification>(task, "IVideoClassification");
+    const auto load_frames = [&]() -> std::vector<Image> {
+        std::vector<Image> frames;
+        if (request.contains("frame_paths")) {
+            for (const auto& entry : request.at("frame_paths"))
+                frames.push_back(read_image(entry.get<std::string>()));
+        } else {
+            const auto path = request.at("image_path").get<std::string>();
+            const auto count = request.value("num_frames", std::size_t{32});
+            frames.push_back(read_image(path));
+            frames.resize(count, frames.front());
+        }
+        return frames;
+    };
+    std::optional<std::vector<Image>> cached;
+    if (!timing.asset_loading_included)
+        cached = load_frames();
+    return measure(
+        timing,
+        [&]() {
+            std::optional<std::vector<Image>> loaded;
+            if (!cached)
+                loaded = load_frames();
+            const auto& frames = cached ? *cached : *loaded;
+            trtmc::VideoClassificationRequest req;
+            req.frames.reserve(frames.size());
+            for (const auto& frame : frames)
+                req.frames.push_back({frame.pixels.data(), frame.pixels.size(), frame.height,
+                                      frame.width, trtmc::VideoFrameFormat::kRgbFloat32});
+            return cls.classify(req);
+        },
+        [](const trtmc::ClassificationResult& result) {
+            return Json{{"classified_videos", 1},
+                        {"top_class", result.top_class},
+                        {"top_score", result.top_score},
+                        {"logits", result.logits}};
         });
 }
 
@@ -5395,7 +5509,8 @@ void inject_artifact_paths(const std::string& operation, Json& operation_request
                            const std::string& output_path) {
     if (operation == "generate_audio" || operation == "speak" || operation == "generate_image" ||
         operation == "speech_dialogue" || operation == "vocode" ||
-        operation == "decode_audio_codes" || operation == "speech_session") {
+        operation == "decode_audio_codes" || operation == "speech_session" ||
+        operation == "codec_audio") {
         std::filesystem::path artifact(output_path);
         artifact.replace_extension(operation == "generate_image" ? ".image" : ".audio");
         operation_request["_artifact_prefix"] = artifact.string();
@@ -5425,6 +5540,7 @@ struct Session {
     std::string selected;
     std::string runtime_root;
     double load_ms{0};
+    bool generate_with_optional_image{false};
     std::optional<trtmc::Model> model;
     std::unique_ptr<trtmc::ITask> task;
 };
@@ -5470,14 +5586,16 @@ Session open_session(const Json& request) {
         const auto& model = session.model.emplace(trtmc::Model::load(bundle, options));
         session.load_ms = elapsed_ms(load_started);
         if (!explicit_task) {
-            // Preserve the established implicit choices once, before dispatch.
-            // Explicit selectors never enter this default-selection branch.
+            // Serve requests may differ from the startup payload in whether they carry an image.
+            // Keep the default for one-shot reports and select from the live request in dispatch.
+            session.generate_with_optional_image = operation == "generate" &&
+                                                   primary == trtmc::ImagesTextToText::kTask &&
+                                                   model.supports<trtmc::TextContinuation>();
             if (operation == "encode" && primary == trtmc::TextToEmbedding::kTask &&
                 model.supports<trtmc::TextToPooledFeatures>())
                 selected = trtmc::TextToPooledFeatures::kTask;
-            else if (operation == "generate" && primary == trtmc::ImagesTextToText::kTask &&
-                     !operation_request.contains("image_path") &&
-                     model.supports<trtmc::TextContinuation>())
+            else if (session.generate_with_optional_image &&
+                     !operation_request.contains("image_path"))
                 selected = trtmc::TextContinuation::kTask;
             // These existing operations already selected a single typed contract
             // independently of the bundle primary; retain that behavior.
@@ -5557,9 +5675,14 @@ Json dispatch(const Session& session, const Json& operation_request, const Timin
     Json measured;
     if (session.model) {
         const trtmc::Model& model = *session.model;
-        if (operation == "generate")
-            measured = run_generate(model, operation_request, timing, selected);
-        else if (operation == "translate")
+        if (operation == "generate") {
+            const auto generation_task =
+                session.generate_with_optional_image
+                    ? (operation_request.contains("image_path") ? trtmc::ImagesTextToText::kTask
+                                                                : trtmc::TextContinuation::kTask)
+                    : std::string_view(selected);
+            measured = run_generate(model, operation_request, timing, std::string(generation_task));
+        } else if (operation == "translate")
             measured = run_translate(model, operation_request, timing, selected);
         else if (operation == "geometry")
             measured = run_geometry(model, operation_request, timing, selected);
@@ -5655,7 +5778,7 @@ Json dispatch(const Session& session, const Json& operation_request, const Timin
             throw std::invalid_argument("semantic benchmark operation is not implemented: " +
                                         operation);
     } else {
-        if (operation_request.contains("token_ids"))
+        if (operation_request.contains("token_ids") && operation != "encode_document_tokens")
             throw std::invalid_argument("token_ids requires a semantic TextSource Task");
 
         using Runner = Json (*)(trtmc::ITask&, const Json&, const Timing&);
@@ -5664,12 +5787,14 @@ Json dispatch(const Session& session, const Json& operation_request, const Timin
             {"generate_image", run_generate_image},
             {"generate_audio", run_generate_audio},
             {"speak", run_speak},
+            {"codec_audio", run_codec_audio},
             {"speech_session", run_speech_session},
             {"transcribe", run_transcribe},
             {"segment", run_segment},
             {"segment_video", run_segment_video},
             {"segment_prompted", run_segment_prompted},
             {"classify", run_classify},
+            {"classify_video", run_classify_video},
             {"detect", run_detect},
             {"analyze_layout", run_analyze_layout},
             {"extract_features", run_extract_features},
@@ -5679,6 +5804,7 @@ Json dispatch(const Session& session, const Json& operation_request, const Timin
             {"rerank", run_rerank},
             {"decide", run_decide},
             {"encode", run_encode},
+            {"encode_document_tokens", run_encode_document_tokens},
             {"embed", run_embed},
             {"solve", run_solve},
             {"control", run_control},
